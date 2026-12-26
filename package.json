@@ -1,0 +1,102 @@
+{
+  "name": "tera",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Workspace local para projetos, código e agentes",
+  "author": "Tera contributors",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "out/main/index.js",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write src tests docs *.md *.json *.ts",
+    "test": "vitest run",
+    "package:win": "pnpm build && electron-builder --win portable --x64",
+    "postinstall": "electron-builder install-app-deps",
+    "test:desktop": "tsx tests/workspace-smoke.ts",
+    "test:live": "tsx tests/live-cli.ts",
+    "test:package": "tsx tests/package-smoke.ts"
+  },
+  "dependencies": {
+    "ai": "^7.1.10",
+    "chokidar": "^6.0.1",
+    "cmdk": "^1.1.1",
+    "katex": "^0.19.1",
+    "nanoid": "^6.0.2",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "shiki": "^4.6.1",
+    "zod": "^4.6.7"
+  },
+  "build": {
+    "appId": "dev.tera.desktop",
+    "productName": "Tera",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/brand",
+        "to": "brand"
+      },
+      {
+        "from": "resources/licenses",
+        "to": "licenses"
+      }
+    ],
+    "win": {
+      "target": "portable",
+      "signExecutable": false,
+      "icon": "resources/brand/tera-icon-e.ico"
+    },
+    "artifactName": "Tera-${version}-${arch}.${ext}"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@monaco-editor/react": "^4.7.0",
+    "@playwright/test": "^1.66.0",
+    "@shadcn/react": "^0.3.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
+    "date-fns": "^4.4.0",
+    "electron": "^45.8.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "eslint": "^10.17.0",
+    "lucide-react": "^1.93.0",
+    "monaco-editor": "^0.58.0",
+    "next-themes": "^0.4.6",
+    "prettier": "^3.10.3",
+    "radix-ui": "^1.9.0",
+    "react": "^19.3.1",
+    "react-day-picker": "^10.0.3",
+    "react-dom": "^19.3.1",
+    "react-resizable-panels": "^4.27.4",
+    "shadcn": "^4.24.1",
+    "sonner": "^2.0.8",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "tw-animate-css": "^1.5.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}
