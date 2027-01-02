@@ -8,7 +8,13 @@ O processo main controla SQLite (`node:sqlite`), arquivos, watchers, Git e subpr
 
 ## Dados
 
-Banco `terabyte.sqlite` em `app.getPath('userData')`, com WAL e migração `PRAGMA user_version=1`. Projetos, tarefas e execuções usam IDs UUID; eventos são ordenados e mensagens em streaming atualizam a mesma linha. Preferências guardam somente caminhos das CLIs. Credenciais não são copiadas pelo Tera. Conversas e saídas de ferramentas podem conter dados sensíveis do projeto.
+Banco `terabyte.sqlite` em `app.getPath('userData')`, com WAL e migração versionada (`PRAGMA user_version=2`). Projetos, tarefas, bots, logs de rotina e execuções usam IDs UUID; eventos são ordenados e mensagens em streaming atualizam a mesma linha. Preferências guardam somente caminhos das CLIs. Credenciais não são copiadas pelo Tera. Conversas e saídas de ferramentas podem conter dados sensíveis do projeto.
+
+## Bots proativos e agendador (Cron)
+
+Cada bot pertence a um projeto específico (com suporte a clonagem entre projetos) e pode definir identidade, instruções complementares, memória persistente (armazenada no SQLite, sem gravar arquivos no repositório do usuário), provedor/modelo/autonomia próprios, modo de histórico (`isolated` ou `continuous`), avatar SVG animado (núcleo TypeScript/SVG portado de `jeremy-prt/bloub`, licença MIT) e múltiplas rotinas agendadas com expressões cron de 5 campos no fuso horário local.
+
+O `BotManager` (`src/main/bots.ts`) executa o agendador no processo `main` enquanto o aplicativo estiver aberto (sem catch-up automático de horários perdidos enquanto fechado). Um mesmo bot nunca sobrepõe execuções: se já estiver ativo quando um cron disparar, o disparo é ignorado e registrado em `bot_logs`; bots distintos podem rodar em paralelo. Ao concluir uma execução, blocos `<tera-bot-memory>...</tera-bot-memory>` na resposta final atualizam a memória persistente do bot. Exclusão de bot remove em cascata o bot, sua memória, seus logs e suas execuções.
 
 Ao abrir o aplicativo, sessões marcadas como iniciando, executando ou aguardando aprovação tornam-se interrompidas. Nenhum comando é reexecutado automaticamente. Fechar o aplicativo encerra árvores de processos e conserva o histórico. A interface pergunta antes de fechar se houver arquivos não salvos ou execuções ativas.
 
