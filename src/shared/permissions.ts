@@ -155,3 +155,32 @@ export function matchesAllowedCommand(command: string, patterns: readonly string
   }
   return null
 }
+
+export type CommandPermissionDecision =
+  | { decision: 'allow_autonomous' }
+  | { decision: 'allow_remembered'; matchedAllowed: string }
+  | { decision: 'require_approval'; matchedBlocked?: string }
+
+/**
+ * Evaluates whether a command can run automatically or requires explicit user approval.
+ * Blocked rules always take precedence over both "autonomous" mode and remembered commands.
+ */
+export function evaluateCommandPermission(
+  command: string,
+  autonomy: Autonomy,
+  allowedCommands: readonly string[],
+  blockedCommands: readonly string[] = [],
+): CommandPermissionDecision {
+  const matchedBlocked = command ? matchesAllowedCommand(command, blockedCommands) : null
+  if (matchedBlocked) {
+    return { decision: 'require_approval', matchedBlocked }
+  }
+  if (autonomy === 'autonomous') {
+    return { decision: 'allow_autonomous' }
+  }
+  const matchedAllowed = command ? matchesAllowedCommand(command, allowedCommands) : null
+  if (matchedAllowed) {
+    return { decision: 'allow_remembered', matchedAllowed }
+  }
+  return { decision: 'require_approval' }
+}
