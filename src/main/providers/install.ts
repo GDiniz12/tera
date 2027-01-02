@@ -8,10 +8,17 @@ import type { Provider } from '../../shared/types'
 const exec = promisify(execFile)
 const active = new Set<Provider>()
 
+const INSTALLABLE_PACKAGES: Partial<Record<Provider, { pkg: string; binRel: string[] }>> = {
+  codex: { pkg: '@openai/codex', binRel: ['@openai', 'codex', 'bin', 'codex.js'] },
+  claude: { pkg: '@anthropic-ai/claude-code', binRel: ['@anthropic-ai', 'claude-code', 'cli.js'] },
+  opencode: { pkg: 'opencode-ai', binRel: ['opencode-ai', 'bin', 'opencode'] },
+}
+
 export function managedCliPath(provider: Provider): string {
-  if (provider !== 'codex') return ''
+  const entry = INSTALLABLE_PACKAGES[provider]
+  if (!entry) return ''
   const root = join(app.getPath('userData'), 'cli', 'node_modules')
-  return join(root, '@openai', 'codex', 'bin', 'codex.js')
+  return join(root, ...entry.binRel)
 }
 
 export async function installProvider(provider: Provider): Promise<void> {
@@ -19,6 +26,12 @@ export async function installProvider(provider: Provider): Promise<void> {
     throw new Error(
       'A Antigravity CLI (agy) deve ser instalada diretamente no sistema. Depois de instalar, clique em Verificar novamente.',
     )
+  if (provider === 'local')
+    throw new Error(
+      'Instale um servidor local (como Ollama ou LM Studio) no sistema e clique em Verificar novamente.',
+    )
+  const entry = INSTALLABLE_PACKAGES[provider]
+  if (!entry) throw new Error('Este provedor não suporta instalação automática pelo Tera.')
   if (active.has(provider)) throw new Error('Instalação já em andamento.')
   active.add(provider)
   try {
@@ -41,7 +54,7 @@ export async function installProvider(provider: Provider): Promise<void> {
         prefix,
         '--no-audit',
         '--no-fund',
-        '@openai/codex',
+        entry.pkg,
       ],
       {
         windowsHide: true,

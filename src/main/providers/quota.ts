@@ -85,6 +85,13 @@ const cache = new Map<
   { configured: string; expires: number; result: Promise<ProviderQuota> }
 >()
 export function readProviderQuota(provider: Provider, configured: string): Promise<ProviderQuota> {
+  if (provider !== 'codex' && provider !== 'antigravity') {
+    return Promise.resolve({
+      windows: [],
+      checkedAt: new Date().toISOString(),
+      status: 'unavailable',
+    })
+  }
   const previous = cache.get(provider)
   if (previous?.configured === configured && previous.expires > Date.now()) return previous.result
   const result = (async (): Promise<ProviderQuota> => {

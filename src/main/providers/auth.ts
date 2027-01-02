@@ -1,9 +1,58 @@
+import { execFile } from 'node:child_process'
 import { tmpdir } from 'node:os'
+import { promisify } from 'node:util'
 import { app, shell } from 'electron'
 import type { ModelOption, Provider } from '../../shared/types'
 import { JsonRpc } from './rpc'
-import { resolveCommand, spawnCommand } from './process'
+import { inspectCommand, resolveCommand, type Command } from './process'
+import { spawnCommand } from './process'
 import { normalizeModels } from './models'
+import { CLAUDE_MODELS } from './claude'
+import { discoverLocalProvider } from './local'
+
+const exec = promisify(execFile)
+
+async function runCliCapture(
+  command: Command,
+  args: string[],
+  timeout = 20000,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  try {
+    const { stdout, stderr } = await exec(command.executable, [...command.args, ...args], {
+      windowsHide: true,
+      timeout,
+      maxBuffer: 1_000_000,
+    })
+    return { stdout, stderr, exitCode: 0 }
+  } catch (error: any) {
+    return {
+      stdout: typeof error?.stdout === 'string' ? error.stdout : '',
+      stderr: typeof error?.stderr === 'string' ? error.stderr : '',
+      exitCode: typeof error?.code === 'number' ? error.code : 1,
+    }
+  }
+}
+
+export function parseOpenCodeModelsOutput(output: string): ModelOption[] {
+  const raw: { id: string; name: string }[] = []
+  const trimmed = output.trim()
+  if (!trimmed) return []
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (Array.isArray(parsed)) {
+      return normalizeModels(parsed)
+    }
+  } catch {
+    /* Parse line-based `opencode models` output. */
+  }
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim()
+    if (!clean || clean.startsWith('#') || /\s/.test(clean)) continue
+    if (!clean.includes('/') && !/^[a-zA-Z0-9._:-]+$/.test(clean)) continue
+    raw.push({ id: clean, name: clean })
+  }
+  return normalizeModels(raw)
+}
 
 export async function client(
   provider: Provider,
@@ -43,6 +92,38 @@ export async function providerAuthStatus(
   configured: string,
   cwd?: string,
 ): Promise<{ connected: boolean; accountLabel?: string; models: ModelOption[] }> {
+  if (provider === 'local') {
+    const discovery = await discoverLocalProvider(configured)
+    return {
+      connected: discovery.connected,
+      accountLabel: discovery.accountLabel,
+      models: discovery.models,
+    }
+  }
+
+  if (provider === 'claude') {
+    const command = await resolveCommand(provider, configured)
+    const { stdout } = await runCliCapture(command, ['auth', 'status', '--json'], 15000)
+    try {
+      const parsed = JSON.parse(stdout.trim())
+      const connected = Boolean(parsed?.loggedIn)
+      if (!connected) return { connected: false, models: [] }
+      const accountLabel =
+        (typeof parsed.email === 'string' && parsed.email) ||
+        (typeof parsed.orgName === 'string' && parsed.orgName) ||
+        (typeof parsed.authMethod === 'string' && parsed.authMethod !== 'none'
+          ? parsed.authMethod
+          : undefined)
+      return {
+        connected: true,
+        accountLabel,
+        models: CLAUDE_MODELS,
+      }
+    } catch {
+      return { connected: false, models: [] }
+    }
+  }
+
   const workingDir = cwd || app?.getPath?.('userData') || tmpdir()
   const rpc = await client(provider, configured, workingDir)
   try {
@@ -61,14 +142,22 @@ export async function providerAuthStatus(
     }
     try {
       const session = await rpc.request('session/new', { cwd: workingDir, mcpServers: [] }, 15000)
+      let models = normalizeModels(session.models?.availableModels ?? [])
+      if (provider === 'opencode' && models.length === 0) {
+        const command = await resolveCommand(provider, configured)
+        const listed = await inspectCommand(command, ['models']).catch(() => '')
+        models = parseOpenCodeModelsOutput(listed)
+      }
       const accountLabel =
         typeof session._meta?.antigravity?.tier?.name === 'string'
           ? session._meta.antigravity.tier.name
-          : undefined
+          : provider === 'opencode'
+            ? 'OpenCode CLI'
+            : undefined
       return {
         connected: true,
         accountLabel,
-        models: normalizeModels(session.models?.availableModels ?? []),
+        models,
       }
     } catch {
       return { connected: false, models: [] }
@@ -79,6 +168,30 @@ export async function providerAuthStatus(
 }
 
 export async function connectProvider(provider: Provider, configured: string): Promise<void> {
+  if (provider === 'local') {
+    const discovery = await discoverLocalProvider(configured)
+    if (!discovery.available) {
+      throw new Error(discovery.error || 'Servidor de modelos locais não encontrado.')
+    }
+    if (!discovery.connected) {
+      throw new Error(discovery.error || 'Servidor encontrado, mas sem modelos disponíveis.')
+    }
+    return
+  }
+
+  if (provider === 'claude') {
+    const command = await resolveCommand(provider, configured)
+    const result = await runCliCapture(command, ['auth', 'login'], 180000)
+    const status = await providerAuthStatus(provider, configured)
+    if (!status.connected) {
+      throw new Error(
+        result.stderr.trim() ||
+          'Não foi possível concluir o login do Claude Code. Tente executar `claude auth login` no terminal.',
+      )
+    }
+    return
+  }
+
   const rpc = await client(provider, configured)
   let loginTimer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -111,8 +224,14 @@ export async function connectProvider(provider: Provider, configured: string): P
         (rpc as JsonRpc & { authMethods?: Array<{ id: string; name: string }> }).authMethods ?? []
       const method =
         methods.find((item) => item.id === 'oauth-personal') ??
-        methods.find((item) => item.id === 'gemini-api-key')
-      if (!method) throw new Error('Esta CLI não oferece um método de autenticação compatível.')
+        methods.find((item) => item.id === 'gemini-api-key') ??
+        methods[0]
+      if (!method)
+        throw new Error(
+          provider === 'opencode'
+            ? 'Configure um provedor ou faça login via `opencode auth login` no terminal e clique em Verificar novamente.'
+            : 'Esta CLI não oferece um método de autenticação compatível.',
+        )
       await rpc.request('authenticate', { methodId: method.id }, 180000)
     }
   } finally {

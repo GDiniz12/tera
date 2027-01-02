@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, shell } from 'electron'
 import { join, basename, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promises as fs } from 'node:fs'
@@ -6,10 +6,18 @@ import { randomUUID } from 'node:crypto'
 import { installProvider } from './providers/install'
 import { connectProvider } from './providers/auth'
 import { readProviderQuota } from './providers/quota'
+import { SystemMetricsCollector } from './system-metrics'
 import { watch, type FSWatcher } from 'chokidar'
 import { Store } from './store'
-import { Runs } from './runs'
-import { listFiles, readFile, saveFile, safePath, searchFiles } from './files'
+import { SecretStore } from './secrets'
+import { Runs, configuredProviderSetting } from './runs'
+import { BotManager } from './bots'
+import { Terminals } from './terminal'
+import { SpeechService } from './speech'
+import { NotificationService } from './notifications'
+import { listFiles, readFile, resolveCanonicalPath, saveFile, safePath, searchFiles } from './files'
+import { getDirectoryRoots, listDirectories } from './directory-browser'
+import { parseWslPath } from '../shared/wsl'
 import { gitStatus, projectDiff } from './git'
 import {
   repositoryState,
@@ -20,12 +28,29 @@ import {
   repositoryLocks,
 } from './github'
 import { schemas } from '../shared/validation'
-import type { Context, Operation, Project, Run, Task } from '../shared/types'
+import type {
+  BotEvent,
+  Context,
+  NotificationNavigationTarget,
+  Operation,
+  Project,
+  Run,
+  RunNotificationEvent,
+  SpeechEvent,
+  Task,
+  TerminalEvent,
+} from '../shared/types'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const windows = new Set<BrowserWindow>()
 let store: Store
+let secrets: SecretStore
 let runs: Runs
+let bots: BotManager
+let terminals: Terminals
+let speech: SpeechService
+let notifications: NotificationService
+const systemMetrics = new SystemMetricsCollector()
 const watchers = new Map<
   string,
   { root: string; watcher: FSWatcher; timer?: ReturnType<typeof setTimeout> }
@@ -37,6 +62,31 @@ const pendingRunIds = new Set<string>()
 const emit = (event: { type: 'data' | 'run' | 'files'; runId?: string }) => {
   for (const window of windows) {
     if (!window.isDestroyed()) window.webContents.send('tera:change', event)
+  }
+}
+const emitTerminal = (event: TerminalEvent) => {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.send('tera:terminal', event)
+  }
+}
+const emitSpeech = (event: SpeechEvent) => {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.send('tera:speech', event)
+  }
+}
+const emitBotEvent = (event: BotEvent) => {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.send('tera:bot-event', event)
+  }
+}
+const emitNotification = (event: RunNotificationEvent) => {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.send('tera:notification', event)
+  }
+}
+const emitNotificationOpen = (target: NotificationNavigationTarget) => {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.send('tera:notification-open', target)
   }
 }
 function changed(runId?: string) {
@@ -82,21 +132,63 @@ async function watchRoot(root: string) {
 }
 async function handle(operation: Operation, input: any, window: BrowserWindow): Promise<unknown> {
   switch (operation) {
+    case 'terminalProfiles':
+      return terminals.profiles(store.settings().terminal?.defaultProfileId)
+    case 'terminalList': {
+      store.get<Project>('projects', input.projectId)
+      return terminals.list(input.projectId)
+    }
+    case 'terminalCreate': {
+      const project = store.get<Project>('projects', input.projectId)
+      return terminals.create({
+        projectId: project.id,
+        cwd: project.path,
+        profileId: input.profileId,
+        defaultProfileId: store.settings().terminal?.defaultProfileId,
+        cols: input.cols,
+        rows: input.rows,
+      })
+    }
+    case 'terminalBuffer':
+      return terminals.buffer(input.terminalId)
+    case 'terminalWrite':
+      return terminals.write(input.terminalId, input.data)
+    case 'terminalResize':
+      return terminals.resize(input.terminalId, input.cols, input.rows)
+    case 'terminalClear':
+      return terminals.clearBuffer(input.terminalId)
+    case 'terminalKill':
+      return terminals.kill(input.terminalId)
     case 'snapshot':
       return store.snapshot()
+    case 'directoryRoots':
+      return getDirectoryRoots()
+    case 'listDirectories':
+      return listDirectories(input.path, input.showHidden)
     case 'openProject': {
-      const result = await dialog.showOpenDialog(window, {
-        properties: ['openDirectory'],
-        title: 'Abrir projeto no Tera',
-      })
-      if (result.canceled) return null
-      const path = await fs.realpath(result.filePaths[0])
+      let selectedPath = input?.path
+      if (!selectedPath) {
+        const result = await dialog.showOpenDialog(window, {
+          properties: ['openDirectory'],
+          title: 'Abrir projeto no Tera',
+        })
+        if (result.canceled || !result.filePaths[0]) return null
+        selectedPath = result.filePaths[0]
+      }
+      const stat = await fs.stat(selectedPath).catch(() => null)
+      if (!stat?.isDirectory()) {
+        throw new Error('Selecione uma pasta válida para abrir o projeto.')
+      }
+      const path = await resolveCanonicalPath(selectedPath)
+      const wslInfo = parseWslPath(path)
+      const name =
+        wslInfo && wslInfo.linuxPath === '/' ? wslInfo.distro : basename(path) || path
       const existing = store.all<Project>('projects').find((p) => p.path === path)
       const project =
         existing ||
         store.put('projects', {
           id: randomUUID(),
-          name: basename(path),
+          name,
           path,
           createdAt: new Date().toISOString(),
         })
@@ -130,22 +222,45 @@ async function handle(operation: Operation, input: any, window: BrowserWindow): 
     }
     case 'settings':
       store.saveSettings(input)
+      speech.setModelProfile(store.settings().speechModel ?? 'turbo')
       changed()
       return
+    case 'pickExecutable': {
+      const result = await dialog.showOpenDialog(window, {
+        properties: ['openFile'],
+        title: input?.title ?? 'Selecionar executável',
+        ...(process.platform === 'win32'
+          ? {
+              filters: [
+                { name: 'Executáveis e scripts', extensions: ['exe', 'cmd', 'bat', 'ps1', 'mjs', 'js'] },
+                { name: 'Todos os arquivos', extensions: ['*'] },
+              ],
+            }
+          : {}),
+      })
+      if (result.canceled || !result.filePaths[0]) return null
+      return result.filePaths[0]
+    }
+    case 'localApiKeyStatus':
+      return secrets.status()
+    case 'setLocalApiKey':
+      return secrets.setLocalApiKey(input.apiKey)
     case 'providers':
       return runs.providers()
     case 'providerQuota':
       return readProviderQuota(
         input.provider,
-        input.provider === 'codex' ? store.settings().codexPath : store.settings().antigravityPath,
+        configuredProviderSetting(store.settings(), input.provider),
       )
+    case 'systemMetrics':
+      return systemMetrics.read()
     case 'installProvider':
       await installProvider(input.provider)
       return runs.providers()
     case 'connectProvider':
       await connectProvider(
         input.provider,
-        input.provider === 'codex' ? store.settings().codexPath : store.settings().antigravityPath,
+        configuredProviderSetting(store.settings(), input.provider),
       )
       changed()
       return
@@ -215,10 +330,10 @@ async function handle(operation: Operation, input: any, window: BrowserWindow): 
     case 'listFiles': {
       const root = rootFor(input)
       await watchRoot(root)
-      return listFiles(root, input.path)
+      return listFiles(root, input.path, store.settings().editor?.ignoredPatterns)
     }
     case 'searchFiles':
-      return searchFiles(rootFor(input), input.query)
+      return searchFiles(rootFor(input), input.query, store.settings().editor?.ignoredPatterns)
     case 'readFile': {
       const root = rootFor(input)
       await watchRoot(root)
@@ -276,7 +391,39 @@ async function handle(operation: Operation, input: any, window: BrowserWindow): 
       const run = store.get<Run>('runs', input.runId)
       if (repositoryLocks.has(await fs.realpath(rootFor({ projectId: run.projectId }))))
         throw new Error('Aguarde a operação Git antes de continuar a IA.')
-      return runs.send(input.runId, input.text)
+      return runs.send(input.runId, input.text, input.attachments)
+    }
+    case 'enqueuePrompt': {
+      return runs.enqueue(input.runId, input.text, input.attachments)
+    }
+    case 'updateQueuedPrompt':
+      return runs.updateQueuedPrompt(
+        input.runId,
+        input.promptId,
+        input.text,
+        input.removeAttachmentIds,
+      )
+    case 'removeQueuedPrompt':
+      return runs.removeQueuedPrompt(input.runId, input.promptId)
+    case 'reorderQueuedPrompt':
+      return runs.reorderQueuedPrompt(input.runId, input.promptId, input.direction)
+    case 'clearQueue':
+      return runs.clearQueue(input.runId)
+    case 'setQueuePaused': {
+      if (!input.paused) {
+        const run = store.get<Run>('runs', input.runId)
+        if (repositoryLocks.has(await fs.realpath(rootFor({ projectId: run.projectId }))))
+          throw new Error('Aguarde a operação Git antes de retomar a fila.')
+      }
+      return runs.setQueuePaused(input.runId, input.paused)
+    }
+    case 'readAttachment':
+      return runs.readAttachment(input.runId, input.attachmentId)
+    case 'openAttachment': {
+      const filePath = runs.attachmentPath(input.runId, input.attachmentId)
+      const error = await shell.openPath(filePath)
+      if (error) throw new Error(error)
+      return
     }
     case 'cancelRun':
       return runs.cancel(input.runId)
@@ -288,6 +435,8 @@ async function handle(operation: Operation, input: any, window: BrowserWindow): 
       return runs.removeAllowedCommand(input.runId, input.pattern)
     case 'approve':
       return runs.approve(input.runId, input.approvalId, input.optionId)
+    case 'answerQuestion':
+      return runs.answerQuestion(input.runId, input.questionId, input.action, input.answers)
     case 'diff': {
       const run = store.get<Run>('runs', input.runId)
       const project = store.get<Project>('projects', run.projectId)
@@ -299,6 +448,33 @@ async function handle(operation: Operation, input: any, window: BrowserWindow): 
       shell.showItemInFolder(project.path)
       return
     }
+    case 'transcribeAudio':
+      return speech.transcribe(input)
+    case 'setActiveContext':
+      notifications.setActiveContext(input)
+      return
+    case 'testNotification':
+      return notifications.sendTest()
+    case 'saveBot':
+      return bots.saveBot(input)
+    case 'deleteBot':
+      return bots.deleteBot(input.botId)
+    case 'cloneBot':
+      return bots.cloneBot(input)
+    case 'setBotEnabled':
+      return bots.setBotEnabled(input.botId, input.enabled)
+    case 'setAllBotsEnabled':
+      return bots.setAllBotsEnabled(input.projectId, input.enabled)
+    case 'setBotRoutineEnabled':
+      return bots.setRoutineEnabled(input.botId, input.routineId, input.enabled)
+    case 'updateBotMemory':
+      return bots.updateMemory(input.botId, input.memory)
+    case 'triggerBotRoutine':
+      return bots.triggerRoutine(input.botId, input.routineId, 'manual')
+    case 'sendBotMessage':
+      return bots.sendMessage(input)
+    case 'botLogs':
+      return bots.logs(input.botId)
   }
 }
 
@@ -323,9 +499,26 @@ async function createWindow() {
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
-  window.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) =>
-    callback(false),
-  )
+  window.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (
+      permission === 'media' &&
+      wc === window.webContents &&
+      'mediaTypes' in details &&
+      Array.isArray(details.mediaTypes) &&
+      details.mediaTypes.length === 1 &&
+      details.mediaTypes[0] === 'audio'
+    ) {
+      callback(true)
+      return
+    }
+    callback(false)
+  })
+  window.webContents.session.setPermissionCheckHandler((wc, permission, _origin, details) => {
+    if (permission === 'media' && wc === window.webContents && details.mediaType === 'audio') {
+      return true
+    }
+    return false
+  })
 
   windows.add(window)
   window.on('close', (event) => {
@@ -349,13 +542,114 @@ async function createWindow() {
 }
 
 app.setName('Tera')
+if (process.platform === 'win32') {
+  app.setAppUserModelId('dev.tera.desktop')
+}
 app.setPath('userData', process.env.TERABYTE_DATA_DIR ?? join(app.getPath('appData'), 'terabyte'))
 app
   .whenReady()
   .then(async () => {
     await fs.mkdir(app.getPath('userData'), { recursive: true })
     store = new Store(join(app.getPath('userData'), 'terabyte.sqlite'))
-    runs = new Runs(store, app.getPath('userData'), changed)
+    secrets = new SecretStore(app.getPath('userData'), safeStorage)
+    const iconPath = app.isPackaged
+      ? join(process.resourcesPath, 'brand/tera-icon-e.png')
+      : join(here, '../../resources/brand/tera-icon-e.png')
+    notifications = new NotificationService({
+      getSettings: () => store.settings(),
+      getRun: (runId) => {
+        try {
+          return store.get<Run>('runs', runId)
+        } catch {
+          return undefined
+        }
+      },
+      getProject: (projectId) => {
+        try {
+          return store.get<Project>('projects', projectId)
+        } catch {
+          return undefined
+        }
+      },
+      isWindowFocused: () =>
+        [...windows].some((win) => !win.isDestroyed() && win.isFocused() && !win.isMinimized()),
+      focusWindow: () => {
+        const target = [...windows].find((win) => !win.isDestroyed())
+        if (!target) return
+        if (target.isMinimized()) target.restore()
+        if (!target.isVisible()) target.show()
+        target.focus()
+      },
+      emitInApp: emitNotification,
+      emitOpen: emitNotificationOpen,
+      iconPath,
+      nativeAdapter: {
+        isSupported: () => Notification.isSupported(),
+        create: (options) => {
+          const native = new Notification({
+            title: options.title,
+            body: options.body,
+            icon: options.icon,
+            silent: options.silent,
+          })
+          return {
+            onClick: (handler) => native.on('click', handler),
+            onClose: (handler) => native.on('close', handler),
+            show: () => native.show(),
+            close: () => native.close(),
+          }
+        },
+      },
+    })
+    runs = new Runs(
+      store,
+      app.getPath('userData'),
+      changed,
+      () => secrets.getLocalApiKey(),
+      async (run) => {
+        const realRoot = await fs.realpath(rootFor({ projectId: run.projectId }))
+        return !repositoryLocks.has(realRoot)
+      },
+      (payload) => notifications.notifyRun(payload),
+    )
+    bots = new BotManager({
+      store,
+      runs,
+      changed,
+      emitBotEvent,
+      canRunInProject: async (projectId) => {
+        const realRoot = await fs.realpath(rootFor({ projectId }))
+        return !repositoryLocks.has(realRoot)
+      },
+      notifyNative: (info) => {
+        const settings = store.settings().notifications
+        if (settings && !settings.nativeNotifications) return
+        if (!Notification.isSupported()) return
+        const native = new Notification({
+          title: info.title,
+          body: info.body,
+          icon: iconPath,
+          silent: !(settings?.soundEnabled ?? true),
+        })
+        native.on('click', () => {
+          const target = [...windows].find((win) => !win.isDestroyed())
+          if (target) {
+            if (target.isMinimized()) target.restore()
+            if (!target.isVisible()) target.show()
+            target.focus()
+          }
+          if (info.runId) {
+            emitNotificationOpen({ projectId: info.projectId, runId: info.runId })
+          }
+        })
+        native.show()
+      },
+    })
+    bots.startScheduler()
+    terminals = new Terminals(emitTerminal)
+    speech = new SpeechService(app.getPath('userData'), emitSpeech, {
+      modelProfile: store.settings().speechModel ?? 'turbo',
+    })
     ipcMain.handle('tera:call', async (event, operation: Operation, raw: unknown) => {
       const window = BrowserWindow.fromWebContents(event.sender)
       if (!window || !windows.has(window) || event.senderFrame !== window.webContents.mainFrame)
@@ -385,6 +679,9 @@ app.on('before-quit', (event) => {
 })
 app.on('will-quit', () => {
   clearTimeout(dataTimer)
+  bots?.stopScheduler()
+  notifications?.close()
+  terminals?.closeAll()
   runs?.close()
   for (const entry of watchers.values()) {
     clearTimeout(entry.timer)

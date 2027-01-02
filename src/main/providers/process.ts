@@ -3,7 +3,7 @@ import { access, readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { DesktopDiscovery, Provider } from '../../shared/types'
-import { discoverDesktop } from './desktop'
+import { discoverDesktop, discoverOpenCodeDesktop } from './desktop'
 const exec = promisify(execFile)
 export interface Command {
   source?: 'desktop' | 'cli' | 'custom'
@@ -11,14 +11,53 @@ export interface Command {
   args: string[]
   path: string
 }
+const NPM_PACKAGES: Partial<Record<Provider, { pkg: string; bin: string }>> = {
+  codex: { pkg: '@openai/codex', bin: 'codex' },
+  opencode: { pkg: 'opencode-ai', bin: 'opencode' },
+  claude: { pkg: '@anthropic-ai/claude-code', bin: 'claude' },
+}
+const CLI_NAMES: Record<Exclude<Provider, 'local'>, string[]> = {
+  codex: ['codex'],
+  antigravity: ['agy', 'antigravity'],
+  opencode: ['opencode'],
+  claude: ['claude'],
+}
+function windowsFallbackCandidates(provider: Exclude<Provider, 'local'>): string[] {
+  const localAppData = process.env.LOCALAPPDATA
+  const userProfile = process.env.USERPROFILE
+  if (provider === 'antigravity') {
+    return [
+      localAppData ? join(localAppData, 'agy', 'bin', 'agy.exe') : '',
+      userProfile ? join(userProfile, '.local', 'bin', 'agy.exe') : '',
+    ].filter(Boolean)
+  }
+  if (provider === 'claude') {
+    return [
+      userProfile ? join(userProfile, '.local', 'bin', 'claude.exe') : '',
+      localAppData ? join(localAppData, 'Programs', 'claude', 'claude.exe') : '',
+    ].filter(Boolean)
+  }
+  if (provider === 'opencode') {
+    return [
+      userProfile ? join(userProfile, '.opencode', 'bin', 'opencode.exe') : '',
+      localAppData ? join(localAppData, 'opencode', 'opencode.exe') : '',
+      userProfile ? join(userProfile, '.local', 'bin', 'opencode.exe') : '',
+    ].filter(Boolean)
+  }
+  return []
+}
 export async function resolveCommand(
   provider: Provider,
   configured: string,
   desktop?: DesktopDiscovery,
 ): Promise<Command> {
+  if (provider === 'local') {
+    throw new Error('O provedor local utiliza URL HTTP em vez de executável CLI.')
+  }
   let path = configured.trim()
-  if (!path && provider === 'codex') {
-    const detected = desktop ?? (await discoverDesktop())
+  if (!path && (provider === 'codex' || provider === 'opencode')) {
+    const detected =
+      desktop ?? (provider === 'codex' ? await discoverDesktop() : await discoverOpenCodeDesktop())
     if (detected.runtimePath) {
       await access(detected.runtimePath)
       return {
@@ -43,7 +82,7 @@ export async function resolveCommand(
     }
   }
   if (!path) {
-    const names = provider === 'antigravity' ? ['agy', 'antigravity'] : ['codex']
+    const names = CLI_NAMES[provider]
     for (const name of names) {
       try {
         const found = await exec(process.platform === 'win32' ? 'where.exe' : 'which', [name], {
@@ -61,18 +100,14 @@ export async function resolveCommand(
         /* Try next binary name or fallback installation. */
       }
     }
-    if (!path && process.platform === 'win32' && provider === 'antigravity') {
-      const candidates = [
-        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
-        process.env.USERPROFILE ? join(process.env.USERPROFILE, '.local', 'bin', 'agy.exe') : '',
-      ].filter(Boolean)
-      for (const candidate of candidates) {
+    if (!path && process.platform === 'win32') {
+      for (const candidate of windowsFallbackCandidates(provider)) {
         try {
           await access(candidate)
           path = candidate
           break
         } catch {
-          /* Try next Antigravity binary path. */
+          /* Try next fallback binary path. */
         }
       }
     }
@@ -80,13 +115,14 @@ export async function resolveCommand(
   if (!path || !isAbsolute(path)) throw new Error(`Informe o caminho absoluto da CLI ${provider}.`)
   await access(path)
   if (/\.(cmd|ps1)$/i.test(path)) {
-    if (provider !== 'codex')
+    const npmMeta = NPM_PACKAGES[provider]
+    if (!npmMeta)
       throw new Error(
         'Não foi possível localizar o entrypoint npm desta CLI. Configure o caminho absoluto do arquivo .js ou executável nativo.',
       )
     // Run npm's JavaScript entry point directly. Never interpolate user input into cmd.exe.
     const dir = dirname(path)
-    const packageName = '@openai/codex'
+    const packageName = npmMeta.pkg
     let candidate = ''
     for (const packageRoot of [
       join(dir, 'node_modules', packageName),
@@ -94,7 +130,7 @@ export async function resolveCommand(
     ]) {
       try {
         const metadata = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
-        const entry = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[provider]
+        const entry = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[npmMeta.bin]
         if (typeof entry === 'string') {
           const file = resolve(packageRoot, entry)
           await access(file)
@@ -159,6 +195,11 @@ export function killTree(child: ChildProcessWithoutNullStreams) {
       { windowsHide: true },
       () => {},
     )
+    try {
+      child.kill()
+    } catch {
+      /* Already terminated. */
+    }
   } else {
     try {
       process.kill(-child.pid, 'SIGTERM')

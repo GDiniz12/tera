@@ -1,10 +1,25 @@
 import { promises as fs } from 'node:fs'
-import { resolve, relative, isAbsolute, dirname, join } from 'node:path'
+import { resolve, relative, isAbsolute, dirname, join, normalize } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { FileDocument, FileEntry } from '../shared/types'
+import { buildWslUncPath, isWslPath, parseWslPath } from '../shared/wsl'
+
+export async function resolveCanonicalPath(targetPath: string): Promise<string> {
+  try {
+    return await fs.realpath(targetPath)
+  } catch (error) {
+    const parsed = parseWslPath(targetPath)
+    if (parsed) {
+      const normalized = buildWslUncPath(parsed.distro, parsed.linuxPath)
+      await fs.stat(normalized)
+      return normalized
+    }
+    throw error
+  }
+}
 
 export function isInside(root: string, target: string) {
-  const rel = relative(root, target)
+  const rel = relative(normalize(root), normalize(target))
   return (
     rel === '' ||
     (!rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) &&
@@ -21,13 +36,13 @@ export async function safePath(root: string, input: string, allowMissing = false
       .some((s) => s.toLowerCase() === '.git' || (s !== '.' && s !== '..' && /[. ]$/.test(s)))
   )
     throw new Error('Caminho não permitido.')
-  const base = await fs.realpath(root)
+  const base = await resolveCanonicalPath(root)
   const target = resolve(base, input || '.')
   if (!isInside(base, target)) throw new Error('Caminho fora do projeto.')
   let check = target
   while (true) {
     try {
-      const canonical = await fs.realpath(check)
+      const canonical = await resolveCanonicalPath(check)
       if (
         !isInside(base, canonical) ||
         relative(base, canonical)
@@ -38,26 +53,56 @@ export async function safePath(root: string, input: string, allowMissing = false
       break
     } catch (error: any) {
       if (!allowMissing || error.code !== 'ENOENT' || check === base) throw error
-      check = dirname(check)
+      const parent = dirname(check)
+      if (parent === check || (isWslPath(base) && !isInside(base, parent))) throw error
+      check = parent
     }
   }
   return target
 }
-export async function listFiles(root: string, path: string): Promise<FileEntry[]> {
+export function matchesIgnoredPattern(name: string, patterns?: readonly string[]): boolean {
+  if (!patterns || patterns.length === 0) return false
+  const lower = name.toLowerCase()
+  for (const raw of patterns) {
+    const pattern = raw.trim().toLowerCase()
+    if (!pattern) continue
+    if (!pattern.includes('*')) {
+      if (lower === pattern) return true
+      continue
+    }
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+    if (new RegExp(`^${escaped}$`).test(lower)) return true
+  }
+  return false
+}
+export async function listFiles(
+  root: string,
+  path: string,
+  ignoredPatterns?: readonly string[],
+): Promise<FileEntry[]> {
   const target = await safePath(root, path)
   const entries = await fs.readdir(target, { withFileTypes: true })
   return entries
-    .filter((e) => e.name !== '.git' && !e.isSymbolicLink())
+    .filter(
+      (e) =>
+        e.name !== '.git' &&
+        !e.isSymbolicLink() &&
+        !matchesIgnoredPattern(e.name, ignoredPatterns),
+    )
     .map((e) => ({ name: e.name, path: join(path, e.name), directory: e.isDirectory() }))
     .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name))
 }
-export async function searchFiles(root: string, query: string): Promise<FileEntry[]> {
+export async function searchFiles(
+  root: string,
+  query: string,
+  ignoredPatterns?: readonly string[],
+): Promise<FileEntry[]> {
   if (!query.trim()) return []
   const result: FileEntry[] = [],
     queue = ['']
   let visited = 0
   while (queue.length && result.length < 200 && visited++ < 3000) {
-    const entries = await listFiles(root, queue.shift()!)
+    const entries = await listFiles(root, queue.shift()!, ignoredPatterns)
     for (const entry of entries) {
       if (
         entry.directory &&
