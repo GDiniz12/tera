@@ -293,3 +293,50 @@ it('inspectCommand lê saída --help mesmo quando escrita em stderr', async () =
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 })
+
+it('contabiliza tempo ativo de turno pausando em aprovação e registrando conclusão/cancelamento', async () => {
+  const { runs } = await setup()
+  const run = await runs.start({
+    projectId: 'project',
+    provider: 'codex',
+    model: '',
+    autonomy: 'approve',
+    prompt: 'Turno com pausa para aprovação',
+  })
+
+  await expect.poll(() => runs.details(run.id).run.status).toBe('waiting')
+  const waitingRun = runs.details(run.id).run
+  expect(waitingRun.activeTurn?.startedAt).toBeTruthy()
+  expect(waitingRun.activeTurn?.pausedAt).toBeTruthy()
+
+  // Aprova após uma breve espera — o tempo aguardando deve ser descontado em pausedMs
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 80))
+  const approval = runs.details(run.id).approvals[0]
+  runs.approve(run.id, approval.id, approval.options[0].id)
+
+  await expect.poll(() => runs.details(run.id).run.status).toBe('completed')
+  const completedDetails = runs.details(run.id)
+  expect(completedDetails.run.activeTurn).toBeUndefined()
+  expect(completedDetails.run.turns).toHaveLength(1)
+  const firstTurn = completedDetails.run.turns![0]
+  expect(firstTurn.status).toBe('completed')
+  expect(firstTurn.userEventId).toBeTruthy()
+  expect(firstTurn.assistantEventId).toBeTruthy()
+  expect(firstTurn.completedAt).toBeTruthy()
+  expect(firstTurn.durationMs).toBeGreaterThanOrEqual(0)
+  const wallMs = Date.parse(firstTurn.completedAt) - Date.parse(firstTurn.startedAt)
+  expect(firstTurn.durationMs).toBeLessThan(wallMs)
+
+  // Segundo turno cancelado também registra duração e horário de encerramento
+  runs.send(run.id, 'Segundo turno que será cancelado')
+  await expect.poll(() => runs.details(run.id).run.status).toBe('waiting')
+  await runs.cancel(run.id)
+  const cancelledRun = runs.details(run.id).run
+  expect(cancelledRun.activeTurn).toBeUndefined()
+  expect(cancelledRun.turns).toHaveLength(2)
+  expect(cancelledRun.turns![1]).toMatchObject({
+    status: 'cancelled',
+  })
+  expect(cancelledRun.turns![1].completedAt).toBeTruthy()
+  expect(cancelledRun.turns![1].durationMs).toBeGreaterThanOrEqual(0)
+})

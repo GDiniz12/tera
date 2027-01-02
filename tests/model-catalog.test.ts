@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
+  defaultModelSelection,
   effortLabel,
   findGroupedSelection,
   groupProviderModels,
+  isValidModelSelection,
 } from '../src/renderer/src/lib/model-catalog'
+import type { ProviderInfo } from '../src/shared/types'
 
 describe('Catálogo de modelos e esforços', () => {
   it('agrupa variantes do Antigravity sem sufixo de esforço no nome e preserva nomes sem esforço', () => {
@@ -61,5 +64,60 @@ describe('Catálogo de modelos e esforços', () => {
 
     expect(effortLabel('low')).toBe('Low')
     expect(effortLabel('xhigh')).toBe('XHigh')
+  })
+
+  it('permite selecionar modelo local detectado em disco mesmo quando o servidor está parado', () => {
+    const providers: ProviderInfo[] = [
+      {
+        provider: 'antigravity',
+        available: true,
+        connected: true,
+        version: '1.0.0',
+        path: 'agy',
+        models: [{ id: 'gemini-pro', name: 'Gemini Pro' }],
+      },
+      {
+        provider: 'local',
+        available: false,
+        connected: false,
+        version: '',
+        path: '',
+        models: [],
+        local: {
+          status: 'installed-stopped',
+          runtimes: [
+            {
+              id: 'lmstudio',
+              label: 'LM Studio',
+              status: 'installed',
+              models: ['Llama-3.2-3B-Instruct-Q4_K_M'],
+            },
+          ],
+          installedModels: ['Llama-3.2-3B-Instruct-Q4_K_M'],
+        },
+      },
+    ]
+
+    // Prefere provedor conectado por padrão
+    expect(defaultModelSelection(providers)).toEqual({
+      provider: 'antigravity',
+      model: 'gemini-pro',
+      effort: undefined,
+    })
+
+    // Aceita seleção explícita do modelo local detectado no disco
+    expect(
+      isValidModelSelection(
+        { provider: 'local', model: 'Llama-3.2-3B-Instruct-Q4_K_M' },
+        providers,
+      ),
+    ).toBe(true)
+
+    // Quando apenas o modelo local em disco existe, usa-o como padrão
+    expect(defaultModelSelection([providers[1]])).toEqual({
+      provider: 'local',
+      model: 'Llama-3.2-3B-Instruct-Q4_K_M',
+      effort: undefined,
+    })
   })
 })

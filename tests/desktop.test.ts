@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import { inspectDesktopPackages } from '../src/main/providers/desktop'
+import {
+  inspectDesktopPackages,
+  inspectOpenCodeDesktopInstallations,
+  parseOpenCodeUninstallEntries,
+} from '../src/main/providers/desktop'
 
 const pkg = (name = 'OpenAI.ChatGPT', version = '1.0.0.0') => ({
   Name: name,
@@ -52,5 +56,76 @@ describe('descoberta do aplicativo no Windows', () => {
   })
   it('não transforma JSON inválido em detecção bem-sucedida', async () => {
     await expect(inspectDesktopPackages('broken', async () => true)).rejects.toThrow()
+  })
+})
+
+describe('descoberta do aplicativo OpenCode Desktop', () => {
+  it('lê registros do Uninstall no Windows usando InstallLocation ou DisplayIcon', () => {
+    const raw = JSON.stringify([
+      {
+        DisplayName: 'OpenCode',
+        InstallLocation: '',
+        DisplayIcon: '"C:\\Users\\dev\\AppData\\Local\\OpenCode\\OpenCode.exe",0',
+        DisplayVersion: '1.2.0',
+      },
+      {
+        DisplayName: 'OpenCode Desktop',
+        InstallLocation: 'D:\\Apps\\OpenCode\\',
+        DisplayVersion: '1.10.0',
+      },
+      {
+        DisplayName: 'Other App',
+        InstallLocation: 'C:\\Other',
+        DisplayVersion: '9.9.9',
+      },
+    ])
+    expect(parseOpenCodeUninstallEntries(raw)).toEqual([
+      { packageName: 'OpenCode Desktop', installDir: 'D:\\Apps\\OpenCode', version: '1.10.0' },
+      {
+        packageName: 'OpenCode',
+        installDir: 'C:\\Users\\dev\\AppData\\Local\\OpenCode',
+        version: '1.2.0',
+      },
+    ])
+  })
+
+  it('localiza o motor sidecar opencode-cli.exe dentro do aplicativo instalado', async () => {
+    const result = await inspectOpenCodeDesktopInstallations(
+      [{ packageName: 'OpenCode', installDir: 'C:\\Users\\dev\\AppData\\Local\\OpenCode', version: '1.2.0' }],
+      async (p) => p.endsWith('opencode-cli.exe'),
+      'win32',
+    )
+    expect(result).toEqual({
+      status: 'detected',
+      packageName: 'OpenCode',
+      version: '1.2.0',
+      runtimePath: 'C:\\Users\\dev\\AppData\\Local\\OpenCode\\opencode-cli.exe',
+    })
+  })
+
+  it('distingue aplicativo OpenCode instalado sem motor sidecar acessível', async () => {
+    const result = await inspectOpenCodeDesktopInstallations(
+      [{ packageName: 'OpenCode', installDir: 'C:\\Program Files\\OpenCode', version: '1.2.0' }],
+      async (p) => p.endsWith('OpenCode.exe'),
+      'win32',
+    )
+    expect(result).toEqual({
+      status: 'detected',
+      packageName: 'OpenCode',
+      version: '1.2.0',
+    })
+  })
+
+  it('detecta OpenCode.app no macOS com sidecar em Contents/MacOS/opencode-cli', async () => {
+    const result = await inspectOpenCodeDesktopInstallations(
+      [{ packageName: 'OpenCode', installDir: '/Applications/OpenCode.app' }],
+      async (p) => p === '/Applications/OpenCode.app/Contents/MacOS/opencode-cli',
+      'darwin',
+    )
+    expect(result).toEqual({
+      status: 'detected',
+      packageName: 'OpenCode',
+      runtimePath: '/Applications/OpenCode.app/Contents/MacOS/opencode-cli',
+    })
   })
 })

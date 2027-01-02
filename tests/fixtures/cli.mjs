@@ -40,10 +40,18 @@ const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ..
 let pending
 let codexApprovalPolicy = 'on-request'
 let acpMode = 'default'
-function completeTurn(request) {
+function summarizeAttachments(request) {
+  const items = codex ? request.params?.input : request.params?.prompt
+  if (!Array.isArray(items)) return ''
+  const types = items.map((item) => item?.type).filter((type) => type && type !== 'text')
+  return types.length ? ` [anexos:${types.join(',')}]` : ''
+}
+function completeTurn(request, suffix = '') {
+  const attachmentSuffix = summarizeAttachments(request)
+  const extra = suffix ? ` ${suffix}` : ''
   const responseText = request.params?.effort
-    ? `Resposta controlada (${request.params.effort}).`
-    : 'Resposta controlada.'
+    ? `Resposta controlada (${request.params.effort}).${attachmentSuffix}${extra}`
+    : `Resposta controlada.${attachmentSuffix}${extra}`
   if (codex) {
     send({
       method: 'item/agentMessage/delta',
@@ -60,7 +68,7 @@ function completeTurn(request) {
       params: {
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'Resposta controlada.' },
+          content: { type: 'text', text: `Resposta controlada.${attachmentSuffix}${extra}` },
         },
       },
     })
@@ -126,6 +134,34 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (m.method === 'turn/start') {
     reply({ turn: { id: 'turn-test' } })
     send({ method: 'turn/started', params: { turn: { id: 'turn-test' } } })
+    const inputText = (m.params?.input ?? [])
+      .filter((i) => i?.type === 'text')
+      .map((i) => i.text)
+      .join('\n')
+    if (inputText.includes('perguntar')) {
+      send({
+        id: 701,
+        method: 'item/tool/requestUserInput',
+        params: {
+          threadId: 'thread-test',
+          turnId: 'turn-test',
+          questions: [
+            {
+              id: 'env',
+              header: 'Ambiente',
+              question: 'Qual ambiente deseja usar?',
+              options: [
+                { value: 'staging', label: 'Staging', description: 'Ambiente de testes' },
+                { value: 'prod', label: 'Produção', description: 'Ambiente principal' },
+              ],
+              isOther: true,
+            },
+          ],
+        },
+      })
+      pending = m
+      return
+    }
     if (codexApprovalPolicy === 'never') {
       completeTurn(m)
       return
@@ -139,6 +175,43 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return
   }
   if (m.method === 'session/prompt') {
+    const promptText = (m.params?.prompt ?? [])
+      .filter((i) => i?.type === 'text')
+      .map((i) => i.text)
+      .join('\n')
+    const marker = 'Solicitação do usuário:\n'
+    const userPrompt = promptText.includes(marker)
+      ? promptText.slice(promptText.indexOf(marker) + marker.length)
+      : promptText
+    if (userPrompt.includes('perguntar')) {
+      send({
+        id: 701,
+        method: 'elicitation/create',
+        params: {
+          mode: 'form',
+          message: 'Confirme as preferências do build',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              target: {
+                type: 'string',
+                title: 'Alvo',
+                description: 'Escolha o alvo de build',
+                enum: ['web', 'desktop'],
+              },
+              minify: {
+                type: 'boolean',
+                title: 'Minificar',
+                description: 'Ativar minificação?',
+              },
+            },
+            required: ['target', 'minify'],
+          },
+        },
+      })
+      pending = m
+      return
+    }
     if (acpMode === 'auto') {
       completeTurn(m)
       return
@@ -159,6 +232,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       },
     })
     pending = m
+    return
+  }
+  if (m.id === 701 && m.result && pending) {
+    completeTurn(pending, `[pergunta:${JSON.stringify(m.result)}]`)
+    pending = undefined
     return
   }
   if (m.id === 700 && m.result && pending) {

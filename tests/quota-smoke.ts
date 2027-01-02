@@ -19,7 +19,13 @@ try {
   const page = await app.firstWindow()
   const fixture = resolve('tests/fixtures/cli.mjs')
   await page.evaluate(async (path) => {
-    await window.tera.call('settings', { codexPath: path, antigravityPath: path })
+    await window.tera.call('settings', {
+      codexPath: path,
+      antigravityPath: path,
+      opencodePath: '',
+      claudePath: '',
+      localBaseUrl: '',
+    })
   }, fixture)
   await page.getByRole('button', { name: 'Configurações', exact: true }).click()
   await page.getByRole('button', { name: 'Verificar novamente' }).click()
