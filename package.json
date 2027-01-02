@@ -17,17 +17,18 @@
     "format": "prettier --write src tests docs *.md *.json *.ts",
     "test": "vitest run",
     "package:win": "pnpm build && electron-builder --win portable --x64",
-    "postinstall": "electron-builder install-app-deps",
     "test:desktop": "tsx tests/workspace-smoke.ts",
     "test:live": "tsx tests/live-cli.ts",
     "test:package": "tsx tests/package-smoke.ts"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.4.0",
     "ai": "^7.1.10",
     "chokidar": "^6.0.1",
     "cmdk": "^1.1.1",
     "katex": "^0.19.1",
     "nanoid": "^6.0.2",
+    "node-pty": "^1.1.0",
     "react-markdown": "^10.1.0",
     "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
@@ -45,6 +46,11 @@
       "out/**/*",
       "package.json"
     ],
+    "asarUnpack": [
+      "**/node_modules/node-pty/**",
+      "**/node_modules/onnxruntime-node/**"
+    ],
+    "npmRebuild": false,
     "extraResources": [
       {
         "from": "resources/brand",
@@ -73,6 +79,8 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "date-fns": "^4.4.0",

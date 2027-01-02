@@ -2,3 +2,6 @@ allowBuilds:
   electron: true
   esbuild: true
   electron-winstaller: false
+  node-pty: false
+  onnxruntime-node: true
+  protobufjs: false
