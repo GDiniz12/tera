@@ -1,4 +1,89 @@
-import type { ModelOption, Provider } from '../../../shared/types'
+import type { ModelOption, Provider, ProviderInfo } from '../../../shared/types'
+import { PROVIDER_ORDER } from './providers'
+
+export interface ModelSelection {
+  provider: Provider
+  model: string
+  effort?: string
+}
+
+export function selectableModelsForProvider(info?: ProviderInfo): ModelOption[] {
+  if (!info) return []
+  if (info.models.length > 0) return info.models
+  if (info.provider === 'local' && info.local?.installedModels.length) {
+    return info.local.installedModels.map((id) => ({ id, name: id }))
+  }
+  return []
+}
+
+export function isProviderSelectable(info?: ProviderInfo): boolean {
+  if (!info) return false
+  if (info.available && info.connected) return true
+  return info.provider === 'local' && (info.local?.installedModels.length ?? 0) > 0
+}
+
+export interface DefaultModelPreferences {
+  defaultProvider?: Provider | ''
+  defaultModel?: string
+  defaultEffort?: string
+  hiddenProviders?: readonly Provider[]
+}
+
+export function filterVisibleProviders(
+  providers: ProviderInfo[],
+  hiddenProviders?: readonly Provider[],
+): ProviderInfo[] {
+  if (!hiddenProviders || hiddenProviders.length === 0) return providers
+  const hidden = new Set(hiddenProviders)
+  return providers.filter((item) => !hidden.has(item.provider))
+}
+
+export function defaultModelSelection(
+  providers: ProviderInfo[],
+  preferences?: DefaultModelPreferences,
+): ModelSelection | null {
+  const visible = filterVisibleProviders(providers, preferences?.hiddenProviders)
+  if (preferences?.defaultProvider) {
+    const preferred: ModelSelection = {
+      provider: preferences.defaultProvider,
+      model: preferences.defaultModel ?? '',
+      ...(preferences.defaultEffort ? { effort: preferences.defaultEffort } : {}),
+    }
+    if (isValidModelSelection(preferred, visible)) {
+      return preferred
+    }
+  }
+  const ordered = PROVIDER_ORDER.map((provider) =>
+    visible.find((item) => item.provider === provider),
+  ).filter((item): item is ProviderInfo => Boolean(item))
+  const chosen =
+    ordered.find((item) => item.available && item.connected) ??
+    ordered.find((item) => isProviderSelectable(item))
+  if (!chosen) return null
+  const models = selectableModelsForProvider(chosen)
+  const grouped = groupProviderModels(chosen.provider, models)
+  const first = grouped[0]
+  if (!first) return { provider: chosen.provider, model: '' }
+  const resolved = first.resolve(first.defaultEffort)
+  return {
+    provider: chosen.provider,
+    model: resolved.model,
+    effort: resolved.effort,
+  }
+}
+
+export function isValidModelSelection(
+  selection: ModelSelection | null,
+  providers: ProviderInfo[],
+): boolean {
+  if (!selection) return false
+  const info = providers.find((item) => item.provider === selection.provider)
+  if (!isProviderSelectable(info)) return false
+  const models = selectableModelsForProvider(info)
+  if (models.length === 0) return selection.model === ''
+  const grouped = groupProviderModels(info!.provider, models)
+  return findGroupedSelection(grouped, selection.model, selection.effort) !== null
+}
 
 export const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 

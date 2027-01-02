@@ -5,6 +5,7 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
 
 import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { CheckIcon, CopyIcon } from "lucide-react"
 
 const codeBlockVariants = cva(
@@ -90,6 +91,7 @@ function CodeBlockCopyButton({
   size = "icon-xs",
   className,
   onClick,
+  "aria-label": ariaLabel = "Copiar código",
   ...props
 }: React.ComponentProps<typeof Button> & { value: string }) {
   const [copied, setCopied] = React.useState(false)
@@ -105,32 +107,31 @@ function CodeBlockCopyButton({
 
   return (
     <>
-      <Button
-        data-slot="code-block-copy-button"
-        data-copied={copied || undefined}
-        variant={variant}
-        size={size}
-        aria-label={copied ? "Copied" : "Copy"}
-        className={cn(className)}
-        onClick={(event) => {
-          onClick?.(event)
-          navigator.clipboard
-            .writeText(value)
-            .then(() => setCopied(true))
-            .catch(() => {})
-        }}
-        {...props}
-      >
-        {copied ? (
-          <CheckIcon
-          />
-        ) : (
-          <CopyIcon
-          />
-        )}
-      </Button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            data-slot="code-block-copy-button"
+            data-copied={copied || undefined}
+            variant={variant}
+            size={size}
+            aria-label={copied ? "Copiado" : ariaLabel}
+            className={cn(className)}
+            onClick={(event) => {
+              onClick?.(event)
+              navigator.clipboard
+                .writeText(value)
+                .then(() => setCopied(true))
+                .catch(() => {})
+            }}
+            {...props}
+          >
+            {copied ? <CheckIcon /> : <CopyIcon />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{copied ? "Copiado" : ariaLabel}</TooltipContent>
+      </Tooltip>
       <span aria-live="polite" className="sr-only">
-        {copied ? "Copied" : ""}
+        {copied ? "Copiado" : ""}
       </span>
     </>
   )

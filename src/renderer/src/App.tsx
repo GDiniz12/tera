@@ -1,7 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { FolderOpen, Plus, KanbanSquare, Settings2, PanelLeftIcon, GitFork, X } from 'lucide-react'
+import {
+  FolderOpen,
+  Plus,
+  KanbanSquare,
+  Settings2,
+  PanelLeftIcon,
+  GitFork,
+  Terminal,
+  X,
+} from 'lucide-react'
 import { cn } from 'cn'
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   SidebarProvider,
@@ -33,8 +43,11 @@ import { Tasks, TaskDialog } from '@/components/tasks'
 import { StartRunDialog } from '@/components/agent'
 import { Settings } from '@/components/settings'
 import { ProviderQuotaIndicator } from '@/components/provider-quota'
+import { SystemStatusIndicator } from '@/components/system-status'
 import { Workspace } from '@/components/workspace'
 import { GitHub } from '@/components/github'
+import { FolderPickerDialog } from '@/components/folder-picker-dialog'
+import { formatWslDisplayPath, isWslPath } from '../../shared/wsl'
 import { toast } from 'sonner'
 import {
   Select,
@@ -45,10 +58,12 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { NavigationContext, useOpenTab } from '@/lib/navigation'
 import type { ProviderInfo, Run, Snapshot, TabTarget } from '../../shared/types'
 
 const CodeEditor = lazy(() => import('@/components/code-editor'))
+const TerminalPanel = lazy(() => import('@/components/terminal-panel'))
 const viewLabels = {
   workspace: '',
   tasks: 'Tarefas',
@@ -138,8 +153,19 @@ export default function App() {
   const dirty = tabs.some((tab) => tab.dirty)
   const [closingTab, setClosingTab] = useState<string>()
   const openTab = useCallback((target: TabTarget) => {
-    const tab = { ...target, id: crypto.randomUUID() }
-    setNavigation((current) => ({ tabs: [...current.tabs, tab], activeId: tab.id }))
+    setNavigation((current) => {
+      if (target.view === 'file' && target.path) {
+        const existing = current.tabs.find(
+          (tab) =>
+            tab.view === 'file' &&
+            tab.projectId === target.projectId &&
+            tab.path === target.path,
+        )
+        if (existing) return { ...current, activeId: existing.id }
+      }
+      const tab = { ...target, id: crypto.randomUUID() }
+      return { tabs: [...current.tabs, tab], activeId: tab.id }
+    })
   }, [])
   const updateTab = useCallback((id: string, patch: Partial<AppTab>) => {
     setNavigation((current) => ({
@@ -167,15 +193,35 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([])
   const [checking, setChecking] = useState(false)
   const [closing, setClosing] = useState(false)
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const [startupError, setStartupError] = useState('')
-  const prevRunStatusesRef = useRef<Map<string, Run['status']> | null>(null)
-  const focusRef = useRef({ view, projectId, selectedRun, dirty })
-  focusRef.current = { view, projectId, selectedRun, dirty }
+  const openRunById = useCallback((targetProjectId: string, targetRunId: string) => {
+    setNavigation((current) => {
+      const existing = current.tabs.find(
+        (tab) => tab.view === 'workspace' && tab.projectId === targetProjectId,
+      )
+      if (existing) {
+        return {
+          tabs: current.tabs.map((tab) =>
+            tab.id === existing.id ? { ...tab, runId: targetRunId } : tab,
+          ),
+          activeId: existing.id,
+        }
+      }
+      const tab: AppTab = {
+        view: 'workspace',
+        projectId: targetProjectId,
+        runId: targetRunId,
+        id: crypto.randomUUID(),
+      }
+      return { tabs: [...current.tabs, tab], activeId: tab.id }
+    })
+  }, [])
   const openRun = useCallback(
     (run: Run) => {
-      openTab({ view: 'workspace', projectId: run.projectId, runId: run.id })
+      openRunById(run.projectId, run.id)
     },
-    [openTab],
+    [openRunById],
   )
   const refreshProviders = useCallback(() => {
     setChecking(true)
@@ -200,44 +246,68 @@ export default function App() {
     })
   }, [refreshProviders])
   useEffect(() => {
-    if (!snapshot) return
-    const prev = prevRunStatusesRef.current
-    const next = new Map<string, Run['status']>()
-    for (const run of snapshot.runs) {
-      next.set(run.id, run.status)
-      if (!prev) continue
-      const previousStatus = prev.get(run.id)
-      if (!previousStatus || previousStatus === run.status) continue
-      const {
-        view: currentView,
-        projectId: currentProjectId,
-        selectedRun: currentRun,
-      } = focusRef.current
-      const isFocused =
-        currentView === 'workspace' && currentProjectId === run.projectId && currentRun === run.id
-      if (isFocused) continue
-      if (run.status === 'waiting') {
-        toast.warning(`Permissão pendente: ${run.title}`, {
-          action: { label: 'Abrir', onClick: () => openRun(run) },
-        })
-      } else if (
-        run.status === 'completed' &&
-        ['starting', 'running', 'waiting'].includes(previousStatus)
-      ) {
-        toast.success(`Conversa concluída: ${run.title}`, {
-          action: { label: 'Abrir', onClick: () => openRun(run) },
-        })
-      } else if (
-        run.status === 'failed' &&
-        ['starting', 'running', 'waiting'].includes(previousStatus)
-      ) {
-        toast.error(`Conversa falhou: ${run.title}`, {
-          action: { label: 'Ver', onClick: () => openRun(run) },
-        })
-      }
-    }
-    prevRunStatusesRef.current = next
-  }, [snapshot, openRun])
+    void window.tera
+      .call('setActiveContext', {
+        view,
+        projectId,
+        runId: selectedRun,
+      })
+      .catch(() => {})
+  }, [view, projectId, selectedRun])
+  useEffect(
+    () =>
+      window.tera.onNotification((event) => {
+        const toastOptions = {
+          description: event.body,
+          action: {
+            label: 'Abrir',
+            onClick: () => openRunById(event.projectId, event.runId),
+          },
+        }
+        if (event.kind === 'approval') {
+          toast.warning(event.title, toastOptions)
+        } else if (event.kind === 'question') {
+          toast.info(event.title, toastOptions)
+        } else {
+          toast.success(event.title, toastOptions)
+        }
+      }),
+    [openRunById],
+  )
+  useEffect(
+    () =>
+      window.tera.onNotificationOpen((target) => {
+        openRunById(target.projectId, target.runId)
+      }),
+    [openRunById],
+  )
+  useEffect(
+    () =>
+      window.tera.onBotEvent((event) => {
+        const label = event.routineName
+          ? `${event.botName} — ${event.routineName}`
+          : event.botName
+        const action = event.runId
+          ? {
+              label: 'Abrir',
+              onClick: () => openRunById(event.projectId, event.runId!),
+            }
+          : undefined
+        if (event.type === 'started') {
+          toast.info(`Rotina iniciada: ${label}`, { action })
+        } else if (event.type === 'completed') {
+          toast.success(`Rotina concluída: ${label}`, { action })
+        } else if (event.type === 'failed') {
+          toast.error(`Rotina falhou: ${label}`, {
+            description: event.message,
+            action,
+          })
+        } else if (event.type === 'waiting') {
+          toast.warning(`Bot aguardando aprovação: ${label}`, { action })
+        }
+      }),
+    [openRunById],
+  )
   useEffect(
     () =>
       window.tera.onCloseRequested(() => {
@@ -249,16 +319,27 @@ export default function App() {
   function navigate(view: TabTarget['view']) {
     openTab({ view })
   }
+  const openProjectTab = useCallback((id: string) => {
+    setNavigation((current) => {
+      const existing = current.tabs.find((tab) => tab.view === 'workspace' && tab.projectId === id)
+      if (existing) return { ...current, activeId: existing.id }
+      const tab: AppTab = { view: 'workspace', projectId: id, id: crypto.randomUUID() }
+      return { tabs: [...current.tabs, tab], activeId: tab.id }
+    })
+  }, [])
   async function openProject() {
-    try {
-      const p = await window.tera.call('openProject', undefined)
-      if (p) openTab({ view: 'workspace', projectId: p.id })
-    } catch (error) {
-      reportError(error)
-    }
+    setFolderPickerOpen(true)
+  }
+  async function handleSelectProjectPath(path: string) {
+    const p = await window.tera.call('openProject', { path })
+    if (p) openProjectTab(p.id)
+  }
+  async function handleOpenNativeProjectPicker() {
+    const p = await window.tera.call('openProject', undefined)
+    if (p) openProjectTab(p.id)
   }
   function chooseProject(id: string) {
-    openTab({ view: 'workspace', projectId: id })
+    openProjectTab(id)
   }
   useEffect(() => {
     document.title = activeTab ? `${tabTitle(activeTab, snapshot)} — Tera` : 'Tera'
@@ -299,14 +380,20 @@ export default function App() {
               <TooltipContent side="right">GitHub</TooltipContent>
             </Tooltip>
             <div className="mt-auto flex flex-col items-center gap-1">
-              {(['codex', 'antigravity'] as const).map((provider) => (
-                <ProviderQuotaIndicator
-                  key={provider}
-                  provider={provider}
-                  connected={Boolean(providers.find((p) => p.provider === provider)?.connected)}
-                  revision={JSON.stringify(snapshot?.settings)}
-                />
-              ))}
+              {snapshot?.settings.general?.showSystemStatus !== false ? (
+                <SystemStatusIndicator />
+              ) : null}
+              {snapshot?.settings.providers?.showQuotaIndicators !== false
+                ? (['codex', 'antigravity'] as const).map((provider) => (
+                    <ProviderQuotaIndicator
+                      key={provider}
+                      provider={provider}
+                      connected={Boolean(providers.find((p) => p.provider === provider)?.connected)}
+                      revision={JSON.stringify(snapshot?.settings)}
+                      refreshSeconds={snapshot?.settings.providers?.quotaRefreshSeconds}
+                    />
+                  ))
+                : null}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -338,18 +425,26 @@ export default function App() {
                 </SidebarGroupAction>
                 <SidebarGroupContent>
                   <SidebarMenu>
-                    {snapshot?.projects.map((p) => (
-                      <SidebarMenuItem key={p.id}>
-                        <SidebarMenuButton
-                          isActive={projectId === p.id && view === 'workspace'}
-                          onClick={() => chooseProject(p.id)}
-                          tooltip={p.name}
-                        >
-                          <FolderOpen />
-                          <span>{p.name}</span>
-                        </SidebarMenuButton>
-                      </SidebarMenuItem>
-                    ))}
+                    {snapshot?.projects.map((p) => {
+                      const wslProject = isWslPath(p.path)
+                      return (
+                        <SidebarMenuItem key={p.id}>
+                          <SidebarMenuButton
+                            isActive={projectId === p.id && view === 'workspace'}
+                            onClick={() => chooseProject(p.id)}
+                            tooltip={wslProject ? `${p.name} — ${formatWslDisplayPath(p.path)}` : p.name}
+                          >
+                            <FolderOpen />
+                            <span className="truncate">{p.name}</span>
+                            {wslProject ? (
+                              <Badge variant="secondary" className="ml-auto shrink-0">
+                                WSL
+                              </Badge>
+                            ) : null}
+                          </SidebarMenuButton>
+                        </SidebarMenuItem>
+                      )
+                    })}
                     <SidebarMenuItem>
                       <SidebarMenuButton tooltip="Abrir projeto" onClick={() => void openProject()}>
                         <Plus />
@@ -376,28 +471,41 @@ export default function App() {
                 <div className="flex shrink-0 items-center gap-2 border-b px-2 py-1">
                   <ScrollArea className="h-11 min-w-0 flex-1">
                     <TabsList ref={tabListRef} aria-label="Abas abertas" variant="line">
-                      {tabs.map((tab) => (
-                        <div key={tab.id} className="flex shrink-0 items-center gap-1">
-                          <TabsTrigger
-                            value={tab.id}
-                            className="max-w-64"
-                            title={tabTitle(tab, snapshot)}
-                          >
-                            <span className="truncate">
-                              {tabTitle(tab, snapshot)}
-                              {tab.dirty ? ' •' : ''}
-                            </span>
-                          </TabsTrigger>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`Fechar aba ${tabTitle(tab, snapshot)}`}
-                            onClick={() => requestCloseTab(tab.id)}
-                          >
-                            <X />
-                          </Button>
-                        </div>
-                      ))}
+                      {tabs.map((tab) => {
+                        const tabProject =
+                          tab.view === 'workspace' && tab.projectId
+                            ? snapshot?.projects.find((item) => item.id === tab.projectId)
+                            : undefined
+                        const tabWsl = tabProject ? isWslPath(tabProject.path) : false
+                        const title = tabTitle(tab, snapshot)
+                        return (
+                          <div key={tab.id} className="flex shrink-0 items-center gap-1">
+                            <TabsTrigger
+                              value={tab.id}
+                              className="max-w-64"
+                              title={
+                                tabProject && tabWsl
+                                  ? `${title} — ${formatWslDisplayPath(tabProject.path)}`
+                                  : title
+                              }
+                            >
+                              <span className="truncate">
+                                {title}
+                                {tab.dirty ? ' •' : ''}
+                              </span>
+                              {tabWsl ? <Badge variant="secondary">WSL</Badge> : null}
+                            </TabsTrigger>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`Fechar aba ${title}`}
+                              onClick={() => requestCloseTab(tab.id)}
+                            >
+                              <X />
+                            </Button>
+                          </div>
+                        )
+                      })}
                     </TabsList>
                     <ScrollBar orientation="horizontal" />
                   </ScrollArea>
@@ -432,6 +540,7 @@ export default function App() {
                       updateTab={updateTab}
                       closeTab={closeTab}
                       openProject={openProject}
+                      openRun={openRun}
                     />
                   </TabsContent>
                 ))}
@@ -448,6 +557,12 @@ export default function App() {
             )}
           </SidebarInset>
         </SidebarProvider>
+        <FolderPickerDialog
+          open={folderPickerOpen}
+          onOpenChange={setFolderPickerOpen}
+          onSelect={handleSelectProjectPath}
+          onFallbackNative={handleOpenNativeProjectPicker}
+        />
         <Dialog open={closing} onOpenChange={setClosing}>
           <DialogContent>
             <DialogHeader>
@@ -510,6 +625,7 @@ function TabPane({
   updateTab,
   closeTab,
   openProject,
+  openRun,
 }: {
   tab: AppTab
   active: boolean
@@ -521,6 +637,7 @@ function TabPane({
   updateTab: (id: string, patch: Partial<AppTab>) => void
   closeTab: (id: string) => void
   openProject: () => Promise<void>
+  openRun: (run: Run) => void
 }) {
   const openTab = useOpenTab()
   const { view, projectId = '', runId: selectedRun, dirty } = tab
@@ -533,145 +650,261 @@ function TabPane({
     (dirty: boolean) => updateTab(tab.id, { dirty }),
     [tab.id, updateTab],
   )
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [terminalMaximized, setTerminalMaximized] = useState(false)
+  const [terminalCount, setTerminalCount] = useState(0)
+  const canUseTerminal = Boolean(project && view !== 'settings')
+  useEffect(() => {
+    if (!active || !canUseTerminal) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && !event.altKey && !event.shiftKey && event.code === 'Backquote') {
+        event.preventDefault()
+        setTerminalOpen((open) => !open)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active, canUseTerminal])
+  useEffect(() => {
+    if (!project) {
+      setTerminalCount(0)
+      return
+    }
+    let mounted = true
+    void window.tera
+      .call('terminalList', { projectId: project.id })
+      .then((list) => {
+        if (mounted) setTerminalCount(list.length)
+      })
+      .catch(() => {})
+    return () => {
+      mounted = false
+    }
+  }, [project])
+  const [newConversation, setNewConversation] = useState(0)
   function startNewConversation() {
-    openTab({ view: 'workspace', projectId })
+    updateTab(tab.id, { runId: undefined })
+    setNewConversation((n) => n + 1)
   }
-  function openRun(run: Run) {
-    openTab({ view: 'workspace', projectId: run.projectId, runId: run.id })
-  }
+  const mainContent = (
+    <main
+      className={cn(
+        'h-full min-h-0 flex-1',
+        view === 'workspace' || view === 'file' || view === 'settings'
+          ? 'overflow-hidden'
+          : 'overflow-auto',
+      )}
+    >
+      {startupError ? (
+        <Alert variant="destructive">
+          <AlertTitle>Falha ao carregar dados</AlertTitle>
+          <AlertDescription>{startupError}</AlertDescription>
+        </Alert>
+      ) : !snapshot ? (
+        <Blank title="Iniciando Tera" description="Carregando seu projeto…" />
+      ) : view === 'settings' ? (
+        <Settings
+          settings={snapshot.settings}
+          providers={providers}
+          refresh={refreshProviders}
+          checking={checking}
+        />
+      ) : !project ? (
+        <Blank
+          title={
+            view === 'workspace' || !snapshot.projects.length
+              ? 'Abra um projeto'
+              : 'Selecione um projeto'
+          }
+          description={
+            view === 'workspace' || !snapshot.projects.length
+              ? 'Escolha uma pasta para começar.'
+              : 'Use o seletor acima. A escolha vale somente para esta aba.'
+          }
+        >
+          <Button onClick={() => void openProject()}>
+            <FolderOpen data-icon="inline-start" />
+            Abrir pasta
+          </Button>
+        </Blank>
+      ) : view === 'task' ? (
+        <TaskDialog
+          projectId={projectId}
+          task={task}
+          initialDate={tab.dueDate ?? ''}
+          close={() => closeTab(tab.id)}
+        />
+      ) : view === 'startRun' ? (
+        <StartRunDialog
+          project={project}
+          task={task}
+          providers={providers}
+          settings={snapshot.settings}
+          close={() => closeTab(tab.id)}
+          onStarted={openRun}
+        />
+      ) : view === 'file' ? (
+        <Suspense fallback={<Blank title="Abrindo arquivo" description="Carregando editor…" />}>
+          <CodeEditor
+            context={{ projectId }}
+            label={project.name}
+            visible={active}
+            onDirty={setDirty}
+            requestedFile={tab.path ?? undefined}
+            hideExplorer={!!tab.path}
+            editorSettings={snapshot.settings.editor}
+          />
+        </Suspense>
+      ) : view === 'workspace' ? (
+        <Workspace
+          key={project.id}
+          project={project}
+          projects={snapshot.projects}
+          runs={runs}
+          bots={snapshot.bots ?? []}
+          selectedRun={selectedRun}
+          selectRun={(id) => updateTab(tab.id, { runId: id })}
+          onStarted={(runId) => updateTab(tab.id, { runId })}
+          newConversation={newConversation}
+          onNewConversation={startNewConversation}
+          onDirty={setDirty}
+          providers={providers}
+          settings={snapshot.settings}
+          active={active}
+          terminalOpen={terminalOpen}
+          onTerminalOpenChange={setTerminalOpen}
+          terminalCount={terminalCount}
+          onTerminalSessionCountChange={setTerminalCount}
+        />
+      ) : view === 'github' ? (
+        <GitHub key={project.id} project={project} active={runs.some(activeRun)} />
+      ) : view === 'tasks' ? (
+        <Tasks
+          key={projectId}
+          projectId={projectId}
+          tasks={tasks}
+          onRun={(task) => openTab({ view: 'startRun', projectId, taskId: task.id })}
+        />
+      ) : (
+        <Blank
+          title="Projeto"
+          description="Gestão do projeto e pull requests serão desenvolvidos nesta área."
+        />
+      )}
+    </main>
+  )
   return (
     <>
       {view !== 'workspace' ? (
-        <header className="flex h-11 shrink-0 items-center gap-2 border-b px-3">
-          <span className="truncate text-sm font-medium">{viewLabels[view]}</span>
-          {['tasks', 'github', 'project'].includes(view) ? (
-            <Select
-              value={projectId}
-              onValueChange={(id) => {
-                updateTab(tab.id, { projectId: id })
-              }}
-            >
-              <SelectTrigger aria-label="Selecionar projeto" className="w-64">
-                <SelectValue placeholder="Selecione um projeto" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  {snapshot?.projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          ) : project ? (
-            <span className="truncate text-sm text-muted-foreground">{project.name}</span>
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-medium">{viewLabels[view]}</span>
+            {['tasks', 'github', 'project'].includes(view) ? (
+              <Select
+                value={projectId}
+                onValueChange={(id) => {
+                  updateTab(tab.id, { projectId: id })
+                }}
+              >
+                <SelectTrigger aria-label="Selecionar projeto" className="w-64">
+                  <SelectValue placeholder="Selecione um projeto" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {snapshot?.projects.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            ) : project ? (
+              <span className="truncate text-sm text-muted-foreground">{project.name}</span>
+            ) : null}
+          </div>
+          {canUseTerminal ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant={terminalOpen ? 'secondary' : 'outline'}
+                  onClick={() => setTerminalOpen((open) => !open)}
+                >
+                  <Terminal data-icon="inline-start" />
+                  Terminal
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Alternar terminal (Ctrl + `)</TooltipContent>
+            </Tooltip>
           ) : null}
         </header>
       ) : null}
-      {view === 'workspace' && project ? (
-        <div className="flex h-11 shrink-0 items-center justify-end border-b px-3">
-          <Button size="sm" variant="outline" onClick={startNewConversation}>
-            <Plus data-icon="inline-start" />
-            Nova conversa
-          </Button>
-        </div>
-      ) : null}
-      <main
-        className={cn(
-          'min-h-0 flex-1',
-          view === 'workspace' || view === 'file' ? 'overflow-hidden' : 'overflow-auto',
-        )}
-      >
-        {startupError ? (
-          <Alert variant="destructive">
-            <AlertTitle>Falha ao carregar dados</AlertTitle>
-            <AlertDescription>{startupError}</AlertDescription>
-          </Alert>
-        ) : !snapshot ? (
-          <Blank title="Iniciando Tera" description="Carregando seu projeto…" />
-        ) : view === 'settings' ? (
-          <Settings
-            settings={snapshot.settings}
-            providers={providers}
-            refresh={refreshProviders}
-            checking={checking}
-          />
-        ) : !project ? (
-          <Blank
-            title={
-              view === 'workspace' || !snapshot.projects.length
-                ? 'Abra um projeto'
-                : 'Selecione um projeto'
-            }
-            description={
-              view === 'workspace' || !snapshot.projects.length
-                ? 'Escolha uma pasta para começar.'
-                : 'Use o seletor acima. A escolha vale somente para esta aba.'
-            }
-          >
-            <Button onClick={() => void openProject()}>
-              <FolderOpen data-icon="inline-start" />
-              Abrir pasta
-            </Button>
-          </Blank>
-        ) : view === 'task' ? (
-          <TaskDialog
-            projectId={projectId}
-            task={task}
-            initialDate={tab.dueDate ?? ''}
-            close={() => closeTab(tab.id)}
-          />
-        ) : view === 'startRun' ? (
-          <StartRunDialog
-            project={project}
-            task={task}
-            providers={providers}
-            close={() => closeTab(tab.id)}
-            onStarted={openRun}
-          />
-        ) : view === 'file' ? (
-          <Suspense fallback={<Blank title="Abrindo arquivo" description="Carregando editor…" />}>
-            <CodeEditor
-              context={{ projectId }}
-              label={project.name}
-              visible={active}
-              onDirty={setDirty}
-              requestedFile={tab.path ?? undefined}
-              hideExplorer={!!tab.path}
-            />
-          </Suspense>
-        ) : view === 'workspace' ? (
-          <Workspace
-            key={project.id}
-            project={project}
-            runs={runs}
-            selectedRun={selectedRun}
-            selectRun={(id) => openTab({ view: 'workspace', projectId, runId: id })}
-            onStarted={(runId) => updateTab(tab.id, { runId })}
-            newConversation={0}
-            onNewConversation={startNewConversation}
-            providers={providers}
-          />
-        ) : view === 'github' ? (
-          <GitHub key={project.id} project={project} active={runs.some(activeRun)} />
-        ) : view === 'tasks' ? (
-          <Tasks
-            key={projectId}
-            projectId={projectId}
-            tasks={tasks}
-            onRun={(task) => openTab({ view: 'startRun', projectId, taskId: task.id })}
-          />
+      {canUseTerminal && view !== 'workspace' && project && terminalOpen ? (
+        terminalMaximized ? (
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <Suspense
+              fallback={<Blank title="Abrindo terminal" description="Iniciando shell do projeto…" />}
+            >
+              <TerminalPanel
+                project={project}
+                visible={active && terminalOpen}
+                maximized={terminalMaximized}
+                terminalSettings={snapshot?.settings.terminal}
+                onToggleMaximize={() => setTerminalMaximized((value) => !value)}
+                onClose={() => {
+                  setTerminalOpen(false)
+                  setTerminalMaximized(false)
+                }}
+                onSessionCountChange={setTerminalCount}
+              />
+            </Suspense>
+          </div>
         ) : (
-          <Blank
-            title="Projeto"
-            description="Gestão do projeto e pull requests serão desenvolvidos nesta área."
-          />
-        )}
-      </main>
+          <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1">
+            <ResizablePanel id="main-content" defaultSize="66%" minSize="25%">
+              {mainContent}
+            </ResizablePanel>
+            <ResizableHandle withHandle />
+            <ResizablePanel id="terminal-panel" defaultSize="34%" minSize="18%">
+              <Suspense
+                fallback={
+                  <Blank title="Abrindo terminal" description="Iniciando shell do projeto…" />
+                }
+              >
+                <TerminalPanel
+                  project={project}
+                  visible={active && terminalOpen}
+                  maximized={terminalMaximized}
+                  terminalSettings={snapshot?.settings.terminal}
+                  onToggleMaximize={() => setTerminalMaximized((value) => !value)}
+                  onClose={() => {
+                    setTerminalOpen(false)
+                    setTerminalMaximized(false)
+                  }}
+                  onSessionCountChange={setTerminalCount}
+                />
+              </Suspense>
+            </ResizablePanel>
+          </ResizablePanelGroup>
+        )
+      ) : (
+        mainContent
+      )}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t px-4 text-[11px] text-muted-foreground">
         <span className="truncate">{project?.path ?? ''}</span>
         <span className="flex shrink-0 items-center gap-3">
+          {canUseTerminal ? (
+            <Button
+              size="xs"
+              variant={terminalOpen ? 'secondary' : 'ghost'}
+              className="h-5 px-1.5 text-[11px]"
+              onClick={() => setTerminalOpen((open) => !open)}
+            >
+              <Terminal data-icon="inline-start" />
+              Terminal{terminalCount > 0 ? ` (${terminalCount})` : ''}
+            </Button>
+          ) : null}
           {totalActiveRuns > 0 && (
             <span>
               {totalActiveRuns === 1

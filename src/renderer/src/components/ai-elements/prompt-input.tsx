@@ -78,20 +78,26 @@ import {
 // Helpers
 // ============================================================================
 
+const attachmentSourceFiles = new Map<string, File>();
+
+const readFileAsDataUrl = (file: Blob): Promise<string | null> =>
+  // FileReader uses callback-based API, wrapping in Promise is necessary
+  // oxlint-disable-next-line eslint-plugin-promise(avoid-new)
+  new Promise((resolve) => {
+    const reader = new FileReader();
+    // oxlint-disable-next-line eslint-plugin-unicorn(prefer-add-event-listener)
+    reader.onloadend = () =>
+      resolve(typeof reader.result === "string" ? reader.result : null);
+    // oxlint-disable-next-line eslint-plugin-unicorn(prefer-add-event-listener)
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+
 const convertBlobUrlToDataUrl = async (url: string): Promise<string | null> => {
   try {
     const response = await fetch(url);
     const blob = await response.blob();
-    // FileReader uses callback-based API, wrapping in Promise is necessary
-    // oxlint-disable-next-line eslint-plugin-promise(avoid-new)
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      // oxlint-disable-next-line eslint-plugin-unicorn(prefer-add-event-listener)
-      reader.onloadend = () => resolve(reader.result as string);
-      // oxlint-disable-next-line eslint-plugin-unicorn(prefer-add-event-listener)
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(blob);
-    });
+    return readFileAsDataUrl(blob);
   } catch {
     return null;
   }
@@ -267,11 +273,16 @@ export const PromptInputProvider = ({
       return;
     }
 
+    const entries = incoming.map((file) => ({ file, id: nanoid() }));
+    for (const { file, id } of entries) {
+      attachmentSourceFiles.set(id, file);
+    }
+
     setAttachmentFiles((prev) => [
       ...prev,
-      ...incoming.map((file) => ({
+      ...entries.map(({ file, id }) => ({
         filename: file.name,
-        id: nanoid(),
+        id,
         mediaType: file.type,
         type: "file" as const,
         url: URL.createObjectURL(file),
@@ -280,6 +291,7 @@ export const PromptInputProvider = ({
   }, []);
 
   const remove = useCallback((id: string) => {
+    attachmentSourceFiles.delete(id);
     setAttachmentFiles((prev) => {
       const found = prev.find((f) => f.id === id);
       if (found?.url) {
@@ -292,6 +304,7 @@ export const PromptInputProvider = ({
   const clear = useCallback(() => {
     setAttachmentFiles((prev) => {
       for (const f of prev) {
+        attachmentSourceFiles.delete(f.id);
         if (f.url) {
           URL.revokeObjectURL(f.url);
         }
@@ -311,6 +324,7 @@ export const PromptInputProvider = ({
   useEffect(
     () => () => {
       for (const f of attachmentsRef.current) {
+        attachmentSourceFiles.delete(f.id);
         if (f.url) {
           URL.revokeObjectURL(f.url);
         }
@@ -597,24 +611,27 @@ export const PromptInput = ({
         return;
       }
 
+      const prepared = sized.map((file) => ({ file, id: nanoid() }));
+
       setItems((prev) => {
         const capacity =
           typeof maxFiles === "number"
             ? Math.max(0, maxFiles - prev.length)
             : undefined;
         const capped =
-          typeof capacity === "number" ? sized.slice(0, capacity) : sized;
-        if (typeof capacity === "number" && sized.length > capacity) {
+          typeof capacity === "number" ? prepared.slice(0, capacity) : prepared;
+        if (typeof capacity === "number" && prepared.length > capacity) {
           onError?.({
             code: "max_files",
             message: "Too many files. Some were not added.",
           });
         }
         const next: (FileUIPart & { id: string })[] = [];
-        for (const file of capped) {
+        for (const { file, id } of capped) {
+          attachmentSourceFiles.set(id, file);
           next.push({
             filename: file.name,
-            id: nanoid(),
+            id,
             mediaType: file.type,
             type: "file",
             url: URL.createObjectURL(file),
@@ -627,14 +644,16 @@ export const PromptInput = ({
   );
 
   const removeLocal = useCallback(
-    (id: string) =>
+    (id: string) => {
+      attachmentSourceFiles.delete(id);
       setItems((prev) => {
         const found = prev.find((file) => file.id === id);
         if (found?.url) {
           URL.revokeObjectURL(found.url);
         }
         return prev.filter((file) => file.id !== id);
-      }),
+      });
+    },
     []
   );
 
@@ -688,6 +707,7 @@ export const PromptInput = ({
         ? controller?.attachments.clear()
         : setItems((prev) => {
             for (const file of prev) {
+              attachmentSourceFiles.delete(file.id);
               if (file.url) {
                 URL.revokeObjectURL(file.url);
               }
@@ -791,6 +811,7 @@ export const PromptInput = ({
     () => () => {
       if (!usingProvider) {
         for (const f of filesRef.current) {
+          attachmentSourceFiles.delete(f.id);
           if (f.url) {
             URL.revokeObjectURL(f.url);
           }
@@ -860,10 +881,20 @@ export const PromptInput = ({
       }
 
       try {
-        // Convert blob URLs to data URLs asynchronously
+        // Convert attached files to data URLs directly from the original File
+        // when available (avoids fetch(blob:...) failures under file:// or strict CSP).
         const convertedFiles: FileUIPart[] = await Promise.all(
-          files.map(async ({ id: _id, ...item }) => {
-            void _id;
+          files.map(async ({ id, ...item }) => {
+            const sourceFile = attachmentSourceFiles.get(id);
+            if (sourceFile) {
+              const dataUrl = await readFileAsDataUrl(sourceFile);
+              if (dataUrl) {
+                return {
+                  ...item,
+                  url: dataUrl,
+                };
+              }
+            }
             if (item.url?.startsWith("blob:")) {
               const dataUrl = await convertBlobUrlToDataUrl(item.url);
               // If conversion failed, keep the original blob URL
@@ -1021,11 +1052,34 @@ export const PromptInputTextarea = ({
       }
 
       const files: File[] = [];
+      const seen = new Set<string>();
 
       for (const item of items) {
         if (item.kind === "file") {
           const file = item.getAsFile();
           if (file) {
+            const ext = file.type.startsWith("image/")
+              ? `.${file.type.slice(6).replace("jpeg", "jpg").split("+")[0] || "png"}`
+              : "";
+            const namedFile =
+              !file.name || file.name === "image.png"
+                ? new File(
+                    [file],
+                    `imagem-colada-${new Date().toISOString().replaceAll(/[:.]/g, "-").slice(0, 19)}${ext || ".png"}`,
+                    { type: file.type || "image/png", lastModified: file.lastModified || Date.now() }
+                  )
+                : file;
+            seen.add(`${namedFile.name}:${namedFile.size}:${namedFile.type}`);
+            files.push(namedFile);
+          }
+        }
+      }
+
+      if (files.length === 0 && event.clipboardData?.files?.length) {
+        for (const file of event.clipboardData.files) {
+          const key = `${file.name}:${file.size}:${file.type}`;
+          if (!seen.has(key)) {
+            seen.add(key);
             files.push(file);
           }
         }

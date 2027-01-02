@@ -36,20 +36,14 @@ function MarkdownCodeBlock({ code, language }: { code: string; language: string 
   const lines = useHighlightedCode(normalized, language)
   return (
     <CodeBlock className="my-3">
-      {language ? (
-        <CodeBlockHeader>
-          <CodeBlockTitle className="font-mono text-xs text-muted-foreground">
-            {language}
-          </CodeBlockTitle>
-          <CodeBlockActions>
-            <CodeBlockCopyButton value={normalized} aria-label="Copiar código" />
-          </CodeBlockActions>
-        </CodeBlockHeader>
-      ) : (
+      <CodeBlockHeader>
+        <CodeBlockTitle className="font-mono text-xs text-muted-foreground">
+          {language || 'código'}
+        </CodeBlockTitle>
         <CodeBlockActions>
           <CodeBlockCopyButton value={normalized} aria-label="Copiar código" />
         </CodeBlockActions>
-      )}
+      </CodeBlockHeader>
       <CodeBlockContent>
         {lines.map((line, index) => (
           <CodeBlockLine key={index}>{line}</CodeBlockLine>

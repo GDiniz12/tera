@@ -20,6 +20,7 @@ import {
   Search,
   Copy,
   Check,
+  ExternalLink,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -39,7 +40,8 @@ import {
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Blank, reportError } from './common'
-import type { Context, FileDocument, FileEntry } from '../../../shared/types'
+import { DEFAULT_EDITOR_SETTINGS } from '../../../shared/settings'
+import type { Context, EditorSettings, FileDocument, FileEntry } from '../../../shared/types'
 
 self.MonacoEnvironment = {
   getWorker: (_id, label) => {
@@ -202,15 +204,24 @@ export default function CodeEditor({
   visible,
   onDirty,
   requestedFile,
+  requestedFileSeq = 0,
   hideExplorer = false,
+  onOpenInNewTab,
+  editorSettings,
 }: {
   context: Context
   label: string
   visible: boolean
   onDirty: (dirty: boolean) => void
   requestedFile?: string
+  requestedFileSeq?: number
   hideExplorer?: boolean
+  onOpenInNewTab?: (path?: string) => void
+  editorSettings?: EditorSettings
 }) {
+  const editorPrefs = editorSettings ?? DEFAULT_EDITOR_SETTINGS
+  const editorPrefsRef = useRef(editorPrefs)
+  editorPrefsRef.current = editorPrefs
   const [documents, setDocuments] = useState<OpenDocument[]>([])
   const documentsRef = useRef(documents)
   documentsRef.current = documents
@@ -338,7 +349,7 @@ export default function CodeEditor({
   }
   useEffect(() => {
     if (requestedFile) void open(requestedFile)
-  }, [key, requestedFile])
+  }, [key, requestedFile, requestedFileSeq])
   async function save() {
     if (!document || document.binary || saving) return
     setSaving(true)
@@ -373,6 +384,31 @@ export default function CodeEditor({
     window.addEventListener('keydown', listener, true)
     return () => window.removeEventListener('keydown', listener, true)
   }, [visible])
+  useEffect(() => {
+    if (
+      editorPrefs.autoSave !== 'afterDelay' ||
+      !document ||
+      document.binary ||
+      document.external ||
+      !isDirty ||
+      saving
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      void saveRef.current()
+    }, editorPrefs.autoSaveDelayMs)
+    return () => clearTimeout(timer)
+  }, [
+    editorPrefs.autoSave,
+    editorPrefs.autoSaveDelayMs,
+    document?.key,
+    document?.draft,
+    document?.binary,
+    document?.external,
+    isDirty,
+    saving,
+  ])
   function startAction(type: 'file' | 'folder' | 'rename') {
     setAction(type)
     setPathInput(
@@ -555,6 +591,21 @@ export default function CodeEditor({
                   </TabsList>
                 </Tabs>
                 <div className="flex shrink-0 items-center gap-1">
+                  {onOpenInNewTab && document ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="Abrir em nova aba"
+                          onClick={() => onOpenInNewTab(document.path)}
+                        >
+                          <ExternalLink />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">Abrir em nova aba</TooltipContent>
+                    </Tooltip>
+                  ) : null}
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -616,22 +667,40 @@ export default function CodeEditor({
                     beforeMount={defineTerabyteTheme}
                     onMount={(editor) => {
                       editorRef.current = editor
+                      editor.onDidBlurEditorWidget(() => {
+                        if (editorPrefsRef.current.autoSave !== 'onFocusChange') return
+                        const current = documentsRef.current.find(
+                          (item) => item.key === activeRef.current,
+                        )
+                        if (
+                          current &&
+                          !current.binary &&
+                          !current.external &&
+                          current.draft !== current.text
+                        ) {
+                          void saveRef.current()
+                        }
+                      })
                     }}
                     language={language(document.path)}
                     theme={TERABYTE_THEME}
                     onChange={updateDraft}
                     options={{
-                      fontSize: 13,
-                      lineHeight: 21,
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                      minimap: { enabled: false },
+                      fontSize: editorPrefs.fontSize,
+                      lineHeight: editorPrefs.lineHeight,
+                      fontFamily: editorPrefs.fontFamily,
+                      fontLigatures: editorPrefs.fontLigatures,
+                      tabSize: editorPrefs.tabSize,
+                      insertSpaces: editorPrefs.insertSpaces,
+                      minimap: { enabled: editorPrefs.minimap },
+                      lineNumbers: editorPrefs.lineNumbers,
                       padding: { top: 12, bottom: 12 },
-                      renderLineHighlight: 'line',
+                      renderLineHighlight: editorPrefs.renderLineHighlight,
                       overviewRulerBorder: false,
                       hideCursorInOverviewRuler: true,
                       scrollBeyondLastLine: false,
                       automaticLayout: true,
-                      wordWrap: 'on',
+                      wordWrap: editorPrefs.wordWrap,
                       scrollbar: {
                         verticalScrollbarSize: 8,
                         horizontalScrollbarSize: 8,
@@ -642,8 +711,19 @@ export default function CodeEditor({
               ) : (
                 <Blank
                   title="Seu código, no contexto certo"
-                  description="Selecione um arquivo no explorador para começar a editar."
-                />
+                  description={
+                    hideExplorer
+                      ? 'Selecione um arquivo no explorador ao lado para visualizar ou editar aqui.'
+                      : 'Selecione um arquivo no explorador para começar a editar.'
+                  }
+                >
+                  {onOpenInNewTab ? (
+                    <Button variant="outline" size="sm" onClick={() => onOpenInNewTab()}>
+                      <ExternalLink data-icon="inline-start" />
+                      Abrir editor em nova aba
+                    </Button>
+                  ) : null}
+                </Blank>
               )}
             </div>
             <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-t bg-muted/20 px-3 text-xs text-muted-foreground">

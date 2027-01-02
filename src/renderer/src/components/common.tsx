@@ -1,7 +1,10 @@
 import type { ReactNode } from 'react'
 import { FolderOpen, LoaderCircle } from 'lucide-react'
 import { toast } from 'sonner'
+import { cn } from 'cn'
 import { Badge } from '@/components/ui/badge'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { providerIcon, providerLabel } from '../lib/providers'
 import {
   Empty,
   EmptyHeader,
@@ -18,7 +21,7 @@ import {
   SelectGroup,
   SelectItem,
 } from '@/components/ui/select'
-import type { Run } from '../../../shared/types'
+import type { Provider, Run } from '../../../shared/types'
 export const reportError = (error: unknown) =>
   toast.error(
     error instanceof Error
@@ -100,5 +103,32 @@ export function RunBadge({ run }: { run: Run }) {
       )}
       {runLabels[run.status]}
     </Badge>
+  )
+}
+export function ProviderLogo({
+  provider,
+  side = 'top',
+  focusable = false,
+  className,
+}: {
+  provider: Provider
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  focusable?: boolean
+  className?: string
+}) {
+  const label = providerLabel(provider)
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          className={cn('inline-flex shrink-0 items-center justify-center', className)}
+          tabIndex={focusable ? 0 : undefined}
+          aria-label={label}
+        >
+          <img src={providerIcon(provider)} alt="" className="size-4 shrink-0" />
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side={side}>{label}</TooltipContent>
+    </Tooltip>
   )
 }

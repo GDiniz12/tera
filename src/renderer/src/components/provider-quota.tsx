@@ -17,10 +17,12 @@ export function ProviderQuotaIndicator({
   provider,
   connected,
   revision,
+  refreshSeconds = 60,
 }: {
   provider: Provider
   connected: boolean
   revision: string
+  refreshSeconds?: number
 }) {
   const [quota, setQuota] = useState<ProviderQuota>()
   const [open, setOpen] = useState(false)
@@ -46,7 +48,8 @@ export function ProviderQuotaIndicator({
       }
     }
     void refresh()
-    const timer = window.setInterval(() => void refresh(), 60000)
+    const intervalMs = Math.max(15, refreshSeconds) * 1000
+    const timer = window.setInterval(() => void refresh(), intervalMs)
     const focus = () => void refresh()
     window.addEventListener('focus', focus)
     document.addEventListener('visibilitychange', focus)
@@ -56,7 +59,7 @@ export function ProviderQuotaIndicator({
       window.removeEventListener('focus', focus)
       document.removeEventListener('visibilitychange', focus)
     }
-  }, [provider, connected, revision])
+  }, [provider, connected, revision, refreshSeconds])
   useEffect(() => {
     if (!open) return
     setNow(Date.now())
